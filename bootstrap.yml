@@ -1,0 +1,329 @@
+name: Bootstrap repository
+on:
+  workflow_dispatch:
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+
+      - name: Create files
+        run: |
+          set -e
+
+          mkdir -p app
+
+          # app/__init__.py
+          cat > app/__init__.py <<'PY'
+# keep package simple
+PY
+
+          # app/main.py
+          cat > app/main.py <<'PY'
+# app/main.py
+import os
+import logging
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+import uvicorn
+from pathlib import Path
+
+from .memory_builder import build_memory_from_drive_if_missing, embed_texts
+
+log = logging.getLogger("memory_service")
+log.setLevel(logging.INFO)
+
+DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
+INDEX_PATH = DATA_DIR / "faiss.index"
+META_PATH = DATA_DIR / "metadata.jsonl"
+
+OPENAI_KEY = os.getenv("OPENAI_API_KEY")
+if not OPENAI_KEY:
+    raise RuntimeError("Set OPENAI_API_KEY in environment")
+# openai is used inside memory_builder
+
+app = FastAPI(title="Drive Memory Service")
+
+STORE = None
+
+@app.on_event("startup")
+def startup_load():
+    global STORE
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    STORE = build_memory_from_drive_if_missing(index_path=str(INDEX_PATH), meta_path=str(META_PATH))
+    if STORE is None:
+        raise RuntimeError("Failed to initialize memory store.")
+    log.info("Memory store ready. Vector count=%s", STORE.index.ntotal)
+
+class QueryRequest(BaseModel):
+    query: str
+    k: int = 5
+
+@app.post("/query")
+def query(req: QueryRequest):
+    q = req.query.strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="Empty query")
+    qvec = embed_texts([q])
+    results = STORE.search(qvec, top_k=req.k)[0]
+    return {"results": results}
+
+if __name__ == "__main__":
+    uvicorn.run("app.main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")), log_level="info")
+PY
+
+          # app/memory_builder.py
+          cat > app/memory_builder.py <<'PY'
+# app/memory_builder.py
+import os
+import io
+import json
+import faiss
+import numpy as np
+from pathlib import Path
+from typing import List, Dict
+import openai
+
+# text extraction libs
+from pdfminer.high_level import extract_text as pdf_extract_text
+from docx import Document as DocxDocument
+from pptx import Presentation
+from openpyxl import load_workbook
+from PIL import Image
+import pytesseract
+
+# Google Drive
+from google.auth.transport.requests import Request
+from google_auth_oauthlib.flow import InstalledAppFlow
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseDownload
+
+SCOPES = ['https://www.googleapis.com/auth/drive.readonly']
+CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "1000"))
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "200"))
+EMBED_MODEL = os.getenv("EMBED_MODEL", "text-embedding-3-small")
+
+openai.api_key = os.getenv("OPENAI_API_KEY")
+
+class FaissStore:
+    def __init__(self, dim):
+        self.dim = dim
+        self.index = faiss.IndexFlatL2(dim)
+        self.meta = []
+
+    def add(self, vectors: np.ndarray, metadatas: List[Dict]):
+        self.index.add(vectors)
+        self.meta.extend(metadatas)
+
+    def save(self, index_path: str, meta_path: str):
+        faiss.write_index(self.index, index_path)
+        with open(meta_path, "w", encoding="utf-8") as f:
+            for m in self.meta:
+                f.write(json.dumps(m) + "\n")
+
+    @classmethod
+    def load(cls, index_path: str, meta_path: str):
+        idx = faiss.read_index(index_path)
+        dim = idx.d
+        store = cls(dim)
+        store.index = idx
+        with open(meta_path, "r", encoding="utf-8") as f:
+            for line in f:
+                store.meta.append(json.loads(line))
+        return store
+
+    def search(self, query_vec: np.ndarray, top_k=5):
+        D, I = self.index.search(query_vec, top_k)
+        results = []
+        for dist_list, idx_list in zip(D, I):
+            out = []
+            for d, i in zip(dist_list, idx_list):
+                meta = self.meta[i]
+                out.append({"score": float(d), "metadata": meta})
+            results.append(out)
+        return results
+
+# Drive helpers
+def get_drive_service():
+    token_path = Path(os.getenv("TOKEN_PATH", "/data/token.json"))
+    client_secrets = os.getenv("GOOGLE_CLIENT_SECRETS_JSON")
+    creds = None
+    if token_path.exists():
+        creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not client_secrets:
+                raise RuntimeError("Set GOOGLE_CLIENT_SECRETS_JSON to a valid path")
+            flow = InstalledAppFlow.from_client_secrets_file(client_secrets, SCOPES)
+            creds = flow.run_local_server(port=0)
+        token_path.write_text(creds.to_json())
+    service = build('drive', 'v3', credentials=creds, cache_discovery=False)
+    return service
+
+def list_drive_files(service, q=None, page_size=1000):
+    files = []
+    page_token = None
+    while True:
+        res = service.files().list(
+            q=q,
+            spaces='drive',
+            fields='nextPageToken, files(id, name, mimeType, modifiedTime, owners, size)',
+            pageSize=page_size,
+            pageToken=page_token
+        ).execute()
+        files.extend(res.get('files', []))
+        page_token = res.get('nextPageToken')
+        if not page_token:
+            break
+    return files
+
+def download_drive_file(service, file_id, mime_type, dest_path: Path):
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if mime_type == 'application/vnd.google-apps.document':
+        request = service.files().export_media(fileId=file_id, mimeType='text/plain')
+    elif mime_type == 'application/vnd.google-apps.spreadsheet':
+        request = service.files().export_media(fileId=file_id,
+                                               mimeType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    elif mime_type == 'application/vnd.google-apps.presentation':
+        request = service.files().export_media(fileId=file_id,
+                                               mimeType='application/vnd.openxmlformats-officedocument.presentationml.presentation')
+    else:
+        request = service.files().get_media(fileId=file_id)
+    fh = io.BytesIO()
+    downloader = MediaIoBaseDownload(fh, request)
+    done = False
+    while not done:
+        status, done = downloader.next_chunk()
+    fh.seek(0)
+    dest_path.write_bytes(fh.read())
+    return str(dest_path)
+
+def extract_text_from_file(path: str, mime_type: str) -> str:
+    p = Path(path)
+    try:
+        if mime_type == 'application/pdf' or p.suffix.lower() == ".pdf":
+            return pdf_extract_text(path)
+        if p.suffix.lower() in (".txt", ".md"):
+            return p.read_text(encoding="utf-8", errors="ignore")
+        if p.suffix.lower() == ".docx":
+            doc = DocxDocument(path)
+            return "\n".join([p.text for p in doc.paragraphs])
+        if p.suffix.lower() == ".pptx":
+            prs = Presentation(path)
+            texts = []
+            for slide in prs.slides:
+                for shape in slide.shapes:
+                    if hasattr(shape, "text"):
+                        texts.append(shape.text)
+            return "\n".join(texts)
+        if p.suffix.lower() in (".xlsx", ".xls", ".xlsm"):
+            wb = load_workbook(path, data_only=True)
+            out = []
+            for sheet in wb.sheetnames:
+                ws = wb[sheet]
+                rows = []
+                for r in ws.iter_rows(values_only=True):
+                    row = ["" if v is None else str(v) for v in r]
+                    rows.append("\t".join(row))
+                out.append(f"Sheet: {sheet}\n" + "\n".join(rows))
+            return "\n\n".join(out)
+        if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".tiff", ".bmp"):
+            img = Image.open(path)
+            text = pytesseract.image_to_string(img)
+            return text
+        return p.read_text(encoding="utf-8", errors="ignore")
+    except Exception as e:
+        print(f"extract failed for {path}: {e}")
+        return ""
+
+def chunk_text(text: str, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):
+    text = text.strip()
+    if not text:
+        return []
+    chunks = []
+    start = 0
+    L = len(text)
+    while start < L:
+        end = min(start + chunk_size, L)
+        chunk = text[start:end]
+        chunks.append(chunk)
+        if end == L:
+            break
+        start = max(start + chunk_size - overlap, end)
+    return chunks
+
+def embed_texts(texts: List[str], model=EMBED_MODEL, batch_size=32):
+    embeddings = []
+    for i in range(0, len(texts), batch_size):
+        resp = openai.Embedding.create(model=model, input=texts[i:i+batch_size])
+        for item in resp['data']:
+            embeddings.append(item['embedding'])
+    return np.array(embeddings, dtype='float32')
+
+def build_memory_from_drive(service=None, target_dir: str = "/data/downloads", index_path: str = "/data/faiss.index", meta_path: str = "/data/metadata.jsonl"):
+    service = service or get_drive_service()
+    q = "trashed = false and mimeType != 'application/vnd.google-apps.folder'"
+    files = list_drive_files(service, q=q)
+    store = None
+    for f in files:
+        fid = f['id']
+        name = f.get('name','')
+        mimeType = f.get('mimeType','')
+        fname_safe = Path(target_dir) / f"{fid}_{name[:80].replace('/','_')}"
+        ext_map = {
+            "application/pdf": ".pdf",
+            "text/plain": ".txt",
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+            "application/vnd.google-apps.document": ".txt",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+            "application/vnd.google-apps.spreadsheet": ".xlsx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+            "application/vnd.google-apps.presentation": ".pptx"
+        }
+        ext = ext_map.get(mimeType, ".bin")
+        target_path = fname_safe.with_suffix(ext)
+        try:
+            download_drive_file(service, fid, mimeType, target_path)
+        except Exception as e:
+            print("download failed", e)
+            continue
+
+        text = extract_text_from_file(str(target_path), mimeType)
+        if not text.strip():
+            continue
+        chunks = chunk_text(text)
+        metadatas = []
+        for ci, chunk in enumerate(chunks):
+            meta = {"file_id": fid, "file_name": name, "chunk_index": ci, "mime_type": mimeType}
+            metadatas.append(meta)
+        vectors = embed_texts(chunks)
+        if store is None:
+            store = FaissStore(vectors.shape[1])
+        store.add(vectors, metadatas)
+    if store:
+        os.makedirs(os.path.dirname(index_path), exist_ok=True)
+        store.save(index_path, meta_path)
+        return store
+    return None
+
+def build_memory_from_drive_if_missing(index_path: str, meta_path: str):
+    if Path(index_path).exists() and Path(meta_path).exists():
+        return FaissStore.load(index_path, meta_path)
+    store = build_memory_from_drive(index_path=index_path, meta_path=meta_path)
+    return store
+PY
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -m "Bootstrap memory service (workflow commit)" || echo "Nothing to commit"
+          git push origin HEAD:main || echo "Push failed"
